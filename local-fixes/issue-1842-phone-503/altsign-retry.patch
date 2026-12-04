@@ -1,0 +1,44 @@
+diff --git a/AltSign/Sources/ALTAppleAPI+Authentication.swift b/AltSign/Sources/ALTAppleAPI+Authentication.swift
+index 2008582..9945435 100644
+--- a/AltSign/Sources/ALTAppleAPI+Authentication.swift
++++ b/AltSign/Sources/ALTAppleAPI+Authentication.swift
+@@ -512,22 +512,36 @@ private extension ALTAppleAPI
+     }
+ }
+ 
++private let ALTMaximumGSAAttempts = 5
++
+ private extension ALTAppleAPI
+ {
+     // GrandSlam rejects requests whose User-Agent and X-MMe-Client-Info don't match the client that generated the anisette data.
+     var userAgent: String { self.authenticationUserAgent ?? "akd/1.0 CFNetwork/808.1.4" }
+     
+-    func sendGSARequest(_ request: URLRequest, completionHandler: @escaping (Result<(Data, HTTPURLResponse), Error>) -> Void)
++    func sendGSARequest(_ request: URLRequest, attempt: Int = 1, completionHandler: @escaping (Result<(Data, HTTPURLResponse), Error>) -> Void)
+     {
+         // Create a new session, and limit the maximum connections to just one at a time.
+         // Otherwise, Apple's servers may reject connections with more than 2 requests.
+         let configuration = URLSessionConfiguration.ephemeral
+         configuration.httpMaximumConnectionsPerHost = 1
+-        
++
+         let session = URLSession(configuration: configuration, delegate: AuthenticationSessionDelegate.shared, delegateQueue: nil)
+         defer { session.finishTasksAndInvalidate() }
+-        
++
+         let dataTask = session.dataTask(with: request) { (data, response, error) in
++            // GSA's edge intermittently answers with a 5xx HTML page before GrandSlam processes the request, so retrying is safe.
++            // Each attempt uses a new session, which forces a new connection.
++            if let httpResponse = response as? HTTPURLResponse, (500...599).contains(httpResponse.statusCode), attempt < ALTMaximumGSAAttempts
++            {
++                let delay = min(pow(2.0, Double(attempt - 1)), 8.0)
++                DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
++                    self.sendGSARequest(request, attempt: attempt + 1, completionHandler: completionHandler)
++                }
++
++                return
++            }
++
+             do
+             {
+                 guard let data = data, let httpResponse = response as? HTTPURLResponse else { throw error ?? ALTAppleAPIError.unknown() }

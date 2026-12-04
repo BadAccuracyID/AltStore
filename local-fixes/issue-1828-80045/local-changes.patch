@@ -1,0 +1,60 @@
+diff --git a/AltServer/AppDelegate.swift b/AltServer/AppDelegate.swift
+index 6fcdc38a..a60d7833 100644
+--- a/AltServer/AppDelegate.swift
++++ b/AltServer/AppDelegate.swift
+@@ -130,6 +130,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
+                 UserDefaults.standard.didPresentInitialNotification = true
+             }
+         }
++
++        // Local installer handoff: consume a single explicit IPA/device request.
++        if let path = UserDefaults.standard.string(forKey: "LocalInstallIPAPath"),
++           let deviceID = UserDefaults.standard.string(forKey: "LocalInstallDeviceUDID")
++        {
++            UserDefaults.standard.removeObject(forKey: "LocalInstallIPAPath")
++            UserDefaults.standard.removeObject(forKey: "LocalInstallDeviceUDID")
++
++            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
++                guard FileManager.default.fileExists(atPath: path),
++                      let device = ALTDeviceManager.shared.availableDevices.first(where: { $0.identifier == deviceID })
++                else {
++                    let alert = NSAlert()
++                    alert.messageText = "The requested iPhone or IPA is unavailable."
++                    alert.runModal()
++                    return
++                }
++
++                self.installApplication(at: URL(fileURLWithPath: path), to: device)
++            }
++        }
+     }
+ 
+     func applicationWillTerminate(_ aNotification: Notification)
+diff --git a/AltStore/Operations/AuthenticationOperation.swift b/AltStore/Operations/AuthenticationOperation.swift
+index 12aa72f9..675d7e2b 100644
+--- a/AltStore/Operations/AuthenticationOperation.swift
++++ b/AltStore/Operations/AuthenticationOperation.swift
+@@ -438,6 +438,15 @@ private extension AuthenticationOperation
+                     verificationHandler = nil
+                 }
+                     
++                // Let AltSign fetch fresh anisette data between sign-in steps.
++                ALTAppleAPI.shared.anisetteDataRefreshHandler = { (completionHandler) in
++                    let fetchAnisetteDataOperation = FetchAnisetteDataOperation(context: self.context)
++                    fetchAnisetteDataOperation.resultHandler = { (result) in
++                        completionHandler(result.value, result.error)
++                    }
++                    self.operationQueue.addOperation(fetchAnisetteDataOperation)
++                }
++
+                 // Resynchronize anisette data when Apple says it's out of sync (hsc 434).
+                 ALTAppleAPI.shared.anisetteDataResyncHandler = { (sim, completionHandler) in
+                     let fetchAnisetteDataOperation = FetchAnisetteDataOperation(context: self.context)
+@@ -450,6 +459,7 @@ private extension AuthenticationOperation
+ 
+                 ALTAppleAPI.shared.authenticate(appleID: appleID, password: password, anisetteData: anisetteData,
+                                                 verificationHandler: verificationHandler) { (account, session, error) in
++                    ALTAppleAPI.shared.anisetteDataRefreshHandler = nil
+                     ALTAppleAPI.shared.anisetteDataResyncHandler = nil
+ 
+                     if let account = account, let session = session

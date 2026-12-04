@@ -1,0 +1,193 @@
+diff --git a/AltStore/Operations/AuthenticationOperation.swift b/AltStore/Operations/AuthenticationOperation.swift
+index 7f433607..faa07c79 100644
+--- a/AltStore/Operations/AuthenticationOperation.swift
++++ b/AltStore/Operations/AuthenticationOperation.swift
+@@ -385,7 +385,23 @@ private extension AuthenticationOperation
+     func authenticate(appleID: String, password: String, completionHandler: @escaping (Result<(ALTAccount, ALTAppleAPISession), Swift.Error>) -> Void)
+     {
+         self.appleIDEmailAddress = appleID
+-        
++
++        // Let AltSign fetch fresh anisette data between sign-in steps, like AltServer does.
++        ALTAppleAPI.shared.anisetteDataRefreshHandler = { [weak self] (completionHandler) in
++            guard let self else { return completionHandler(nil, OperationError.unknown()) }
++
++            let refreshOperation = FetchAnisetteDataOperation(context: self.context)
++            refreshOperation.resultHandler = { (result) in
++                switch result
++                {
++                case .failure(let error): completionHandler(nil, error)
++                case .success(let anisetteData): completionHandler(anisetteData, nil)
++                }
++            }
++
++            self.operationQueue.addOperation(refreshOperation)
++        }
++
+         // Apple can ask for the anisette data to be resynchronized partway through signing in (hsc 434),
+         // which only the anisette server that provisioned it can do.
+         ALTAppleAPI.shared.anisetteDataResyncHandler = { [weak self] (sim, completionHandler) in
+diff --git a/AltStore/Operations/FetchAnisetteDataOperation.swift b/AltStore/Operations/FetchAnisetteDataOperation.swift
+index 8d84fc17..f685c511 100644
+--- a/AltStore/Operations/FetchAnisetteDataOperation.swift
++++ b/AltStore/Operations/FetchAnisetteDataOperation.swift
+@@ -85,29 +85,35 @@ class FetchAnisetteDataOperation: ResultOperation<ALTAnisetteData>, @unchecked S
+                 Logger.sideload.notice("Fetching anisette data...")
+ 
+                 let anisetteData: ALTAnisetteData
++                let userAgent: String?
+ 
+                 // Only the server that provisioned the adi.pb can resynchronize it, so go straight back to it.
+                 if let sim = self.resynchronizationData
+                 {
+                     guard let serverURL = UserDefaults.shared.preferredAnisetteServerURL else { throw AnisetteServerError.unavailable() }
+ 
+-                    anisetteData = try await self.fetchAnisetteData(from: serverURL, resynchronizing: sim)
++                    (anisetteData, userAgent) = try await self.fetchAnisetteData(from: serverURL, resynchronizing: sim)
+                 }
+                 // Use Remote AltServer when set up and preferred.
+                 else if UserDefaults.shared.prefersRemoteAltServer
+                 {
+                     // AltServerless route
+-                    anisetteData = try await self.fetchAnisetteDataFromAvailableServer()
++                    (anisetteData, userAgent) = try await self.fetchAnisetteDataFromAvailableServer()
+                 }
+                 else if let server = self.context.server
+                 {
+                     anisetteData = try await self.fetchAnisetteData(fromAltServer: server)
++                    userAgent = await self.fetchUserAgent(matching: anisetteData.deviceDescription)
+                 }
+                 else
+                 {
+                     throw OperationError.serverNotFound
+                 }
+-                
++
++                // Apple rejects GrandSlam requests whose User-Agent doesn't match the client that generated the anisette data (HTTP 503).
++                // nil falls back to AltSign's default User-Agent.
++                ALTAppleAPI.shared.authenticationUserAgent = userAgent
++
+                 let regex = Regex {
+                     "com.apple.dt.Xcode/"
+                     OneOrMore {
+@@ -191,7 +197,47 @@ private extension FetchAnisetteDataOperation
+         }
+     }
+     
+-    func fetchAnisetteDataFromAvailableServer() async throws -> ALTAnisetteData
++    // AltServer sends only the anisette data, not the User-Agent of the anisette server that generated it.
++    // Anisette servers report both in client_info, so take the User-Agent from a known server with the same client info.
++    func fetchUserAgent(matching clientInfo: String) async -> String?
++    {
++        var servers: [AnisetteServer]
++        do
++        {
++            servers = try await AnisetteServerManager.shared.fetchServers()
++        }
++        catch
++        {
++            Logger.sideload.error("Failed to fetch remote anisette server list: \(error.localizedDescription, privacy: .public)")
++            servers = UserDefaults.shared.anisetteServers ?? []
++        }
++
++        var serverURLs = servers.map(\.url)
++        if let preferredURL = UserDefaults.shared.preferredAnisetteServerURL, !serverURLs.contains(preferredURL)
++        {
++            serverURLs.insert(preferredURL, at: 0)
++        }
++
++        for serverURL in serverURLs
++        {
++            do
++            {
++                let response = try await self.fetchClientInfo(from: serverURL)
++                guard response.clientInfo == clientInfo else { continue }
++
++                return response.userAgent
++            }
++            catch
++            {
++                Logger.sideload.error("Failed to fetch client info from anisette server \(serverURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
++            }
++        }
++
++        Logger.sideload.notice("No known anisette server matches AltServer's client info; using the default User-Agent.")
++        return nil
++    }
++
++    func fetchAnisetteDataFromAvailableServer() async throws -> (ALTAnisetteData, userAgent: String)
+     {
+         // Use preferred URL if it exists.
+         if let preferredURL = UserDefaults.shared.preferredAnisetteServerURL
+@@ -216,9 +262,9 @@ private extension FetchAnisetteDataOperation
+         {
+             do
+             {
+-                let anisetteData = try await self.fetchAnisetteData(from: server.url)
++                let result = try await self.fetchAnisetteData(from: server.url)
+                 UserDefaults.shared.preferredAnisetteServerURL = server.url
+-                return anisetteData
++                return result
+             }
+             catch
+             {
+@@ -231,22 +277,11 @@ private extension FetchAnisetteDataOperation
+     }
+     
+     // Based on SideStore's FetchAnisetteDataOperation: https://github.com/SideStore/SideStore/blob/develop/AltStore/Operations/FetchAnisetteDataOperation.swift
+-    func fetchAnisetteData(from serverURL: URL, resynchronizing sim: String? = nil) async throws -> ALTAnisetteData
++    func fetchAnisetteData(from serverURL: URL, resynchronizing sim: String? = nil) async throws -> (ALTAnisetteData, userAgent: String)
+     {
+         // 1. Fetch client_info from the server
+-        let clientInfoURL = serverURL.appending(components: "v3", "client_info")
+-        
+-        struct Response: Decodable
+-        {
+-            var clientInfo: String
+-            var userAgent: String
+-        }
+-        
+-        let decoder = Foundation.JSONDecoder()
+-        decoder.keyDecodingStrategy = .convertFromSnakeCase
+-        
+-        let response: Response = try await self.send(URLRequest(url: clientInfoURL), decoder: decoder, anisetteServerURL: serverURL)
+-        
++        let response = try await self.fetchClientInfo(from: serverURL)
++
+         // 2. Provision against this server unless we have a cached anisette identifier + adi.pb with the same client info.
+         // A cached adi.pb from a different anisette implementation is no longer accepted, so discard it when the client info changes.
+         let identity: AnisetteIdentity
+@@ -280,7 +315,7 @@ private extension FetchAnisetteDataOperation
+         let (machineID, oneTimePassword, routingInfo) = try await self.fetchHeaders(from: serverURL, identity: identity, adiPB: adiPB, sim: sim)
+ 
+         // 4. Construct & return ALTAnisetteData
+-        return ALTAnisetteData(
++        let anisetteData = ALTAnisetteData(
+             machineID: machineID,
+             oneTimePassword: oneTimePassword,
+             localUserID: identity.localUserID,
+@@ -292,6 +327,24 @@ private extension FetchAnisetteDataOperation
+             locale: .current,
+             timeZone: .current
+         )
++        return (anisetteData, response.userAgent)
++    }
++
++    func fetchClientInfo(from serverURL: URL) async throws -> (clientInfo: String, userAgent: String)
++    {
++        let clientInfoURL = serverURL.appending(components: "v3", "client_info")
++
++        struct Response: Decodable
++        {
++            var clientInfo: String
++            var userAgent: String
++        }
++
++        let decoder = Foundation.JSONDecoder()
++        decoder.keyDecodingStrategy = .convertFromSnakeCase
++
++        let response: Response = try await self.send(URLRequest(url: clientInfoURL), decoder: decoder, anisetteServerURL: serverURL)
++        return (response.clientInfo, response.userAgent)
+     }
+ 
+     func fetchHeaders(from serverURL: URL, identity: AnisetteIdentity, adiPB: Data, sim: String? = nil) async throws -> (machineID: String, oneTimePassword: String, routingInfo: UInt64)

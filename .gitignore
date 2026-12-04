@@ -8,6 +8,10 @@
 ## Build generated
 build/
 DerivedData
+dist/
+
+# Downloaded while evaluating the newer Classic beta; unused by 2.2.1.
+Dependencies/idevice/
 
 ## Various settings
 *.pbxuser
