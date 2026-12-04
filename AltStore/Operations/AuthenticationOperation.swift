@@ -438,6 +438,15 @@ private extension AuthenticationOperation
                     verificationHandler = nil
                 }
                     
+                // Let AltSign fetch fresh anisette data between sign-in steps.
+                ALTAppleAPI.shared.anisetteDataRefreshHandler = { (completionHandler) in
+                    let fetchAnisetteDataOperation = FetchAnisetteDataOperation(context: self.context)
+                    fetchAnisetteDataOperation.resultHandler = { (result) in
+                        completionHandler(result.value, result.error)
+                    }
+                    self.operationQueue.addOperation(fetchAnisetteDataOperation)
+                }
+
                 // Resynchronize anisette data when Apple says it's out of sync (hsc 434).
                 ALTAppleAPI.shared.anisetteDataResyncHandler = { (sim, completionHandler) in
                     let fetchAnisetteDataOperation = FetchAnisetteDataOperation(context: self.context)
@@ -450,6 +459,7 @@ private extension AuthenticationOperation
 
                 ALTAppleAPI.shared.authenticate(appleID: appleID, password: password, anisetteData: anisetteData,
                                                 verificationHandler: verificationHandler) { (account, session, error) in
+                    ALTAppleAPI.shared.anisetteDataRefreshHandler = nil
                     ALTAppleAPI.shared.anisetteDataResyncHandler = nil
 
                     if let account = account, let session = session

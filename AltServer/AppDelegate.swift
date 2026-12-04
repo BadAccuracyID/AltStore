@@ -130,6 +130,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 UserDefaults.standard.didPresentInitialNotification = true
             }
         }
+
+        // Local installer handoff: consume a single explicit IPA/device request.
+        if let path = UserDefaults.standard.string(forKey: "LocalInstallIPAPath"),
+           let deviceID = UserDefaults.standard.string(forKey: "LocalInstallDeviceUDID")
+        {
+            UserDefaults.standard.removeObject(forKey: "LocalInstallIPAPath")
+            UserDefaults.standard.removeObject(forKey: "LocalInstallDeviceUDID")
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                guard FileManager.default.fileExists(atPath: path),
+                      let device = ALTDeviceManager.shared.availableDevices.first(where: { $0.identifier == deviceID })
+                else {
+                    let alert = NSAlert()
+                    alert.messageText = "The requested iPhone or IPA is unavailable."
+                    alert.runModal()
+                    return
+                }
+
+                self.installApplication(at: URL(fileURLWithPath: path), to: device)
+            }
+        }
     }
 
     func applicationWillTerminate(_ aNotification: Notification)
