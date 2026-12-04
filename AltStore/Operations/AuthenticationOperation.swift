@@ -385,7 +385,23 @@ private extension AuthenticationOperation
     func authenticate(appleID: String, password: String, completionHandler: @escaping (Result<(ALTAccount, ALTAppleAPISession), Swift.Error>) -> Void)
     {
         self.appleIDEmailAddress = appleID
-        
+
+        // Let AltSign fetch fresh anisette data between sign-in steps, like AltServer does.
+        ALTAppleAPI.shared.anisetteDataRefreshHandler = { [weak self] (completionHandler) in
+            guard let self else { return completionHandler(nil, OperationError.unknown()) }
+
+            let refreshOperation = FetchAnisetteDataOperation(context: self.context)
+            refreshOperation.resultHandler = { (result) in
+                switch result
+                {
+                case .failure(let error): completionHandler(nil, error)
+                case .success(let anisetteData): completionHandler(anisetteData, nil)
+                }
+            }
+
+            self.operationQueue.addOperation(refreshOperation)
+        }
+
         // Apple can ask for the anisette data to be resynchronized partway through signing in (hsc 434),
         // which only the anisette server that provisioned it can do.
         ALTAppleAPI.shared.anisetteDataResyncHandler = { [weak self] (sim, completionHandler) in
